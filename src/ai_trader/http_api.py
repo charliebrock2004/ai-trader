@@ -42,7 +42,7 @@ from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Optional
 
 from fastapi import Body, FastAPI, Path, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from ai_trader.rpc import MUTATING_COMMANDS, READ_COMMANDS, handle
 from ai_trader.safety import LIVE_TRADING_ALLOWED
@@ -91,6 +91,10 @@ class _RateLimiter:
                 return False
             window.append(now)
             return True
+
+
+#: How long a built checkpoint is served before the next request rebuilds it.
+SNAPSHOT_REUSE_SECONDS = 60.0
 
 
 def _json(payload: dict[str, Any], status: int = 200) -> JSONResponse:
@@ -253,16 +257,70 @@ def create_app() -> FastAPI:
         """Forward paper tournament leaderboard. Simulated; places no orders."""
         return read("tournament")
 
+    def _snapshot_meta() -> tuple[dict[str, Any], int]:
+        from ai_trader.persist import build_snapshot_file, recent_snapshot_meta, snapshot_problem
+
+        # These routes are public. A rebuild copies the whole ledger, so a
+        # recent build is reused rather than repeated for every caller.
+        meta = recent_snapshot_meta(SNAPSHOT_REUSE_SECONDS) or build_snapshot_file()
+        problem = snapshot_problem(meta)
+        if problem:
+            # 503, not an empty ledger. The checkpoint job treats any non-200
+            # as "try later", which is exactly right while the worker boots.
+            return {"ok": False, "publishable": False, "reason": problem, "live": False}, 503
+        meta["publishable"] = True
+        return meta, 200
+
+    @app.get("/api/snapshot/meta")
+    def snapshot_meta() -> JSONResponse:
+        """Build the paper ledger checkpoint on disk and describe it. Not a trade."""
+        body, status = _snapshot_meta()
+        return _json(body, status)
+
+    @app.get("/api/snapshot.db.gz")
+    def snapshot_db() -> Any:
+        """The checkpoint built by the last /api/snapshot/meta, streamed from disk."""
+        from ai_trader.persist import snapshot_file_path, snapshot_problem
+
+        packed = snapshot_file_path()
+        if not packed.exists():
+            body, status = _snapshot_meta()
+            if status != 200:
+                return _json(body, status)
+        else:
+            problem = snapshot_problem({"sha256": "x", "size": 1, "ledger_rows": {"agent_life": 1}})
+            if problem:
+                return _json(
+                    {"ok": False, "publishable": False, "reason": problem, "live": False}, 503
+                )
+        return FileResponse(
+            str(packed),
+            media_type="application/gzip",
+            filename="snapshot.db.gz",
+            headers=_NO_STORE,
+        )
+
     @app.get("/api/snapshot")
     def snapshot() -> JSONResponse:
-        """Paper ledger dump for the free-host checkpoint job. Not a trade."""
+        """Retired: the ledger as one JSON body, built in memory.
+
+        It crashed the 512 MB host once the ledger grew. It answers 410 unless
+        LEGACY_SNAPSHOT_JSON=true, which exists for one release as a way back.
+        """
+        if os.environ.get("LEGACY_SNAPSHOT_JSON", "").strip().lower() != "true":
+            return _json(
+                {
+                    "ok": False,
+                    "live": False,
+                    "reason": "Gone. Use /api/snapshot/meta and /api/snapshot.db.gz.",
+                },
+                410,
+            )
         from ai_trader.persist import build_snapshot, snapshot_problem
 
         body = build_snapshot()
         problem = snapshot_problem(body)
         if problem:
-            # 503, not an empty ledger. The checkpoint job treats any non-200
-            # as "try later", which is exactly right while the worker boots.
             return _json(
                 {"ok": False, "publishable": False, "reason": problem, "live": False},
                 503,

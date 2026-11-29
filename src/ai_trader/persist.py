@@ -6,8 +6,16 @@ book and resurrect a dead agent.
 
 This module checkpoints the database onto the public ``worker-endpoint`` GitHub
 branch (read with no token, write with ``GITHUB_TOKEN`` if present). A GitHub
-Actions workflow also pulls ``GET /api/snapshot`` on a schedule so a worker
-without write credentials still has a durable copy.
+Actions workflow also pulls ``GET /api/snapshot/meta`` and
+``GET /api/snapshot.db.gz`` on a schedule so a worker without write credentials
+still has a durable copy.
+
+The checkpoint is a gzipped SQLite file (``snapshot.db.gz``) plus a small JSON
+description (``snapshot.meta.json``). It is built on disk with SQLite's online
+backup API and streamed everywhere: the ledger is never held in memory. The
+earlier format, one JSON body carrying a full SQL dump (``snapshot.json``), grew
+to 60 MB and its in-memory build crashed the 512 MB host; it is still read at
+boot when it is the only checkpoint present.
 
 Local tests never hit the network: restore only runs when ``RENDER`` is set
 (or ``PERSIST_RESTORE=true``). A missing checkpoint is reported, never faked.
@@ -15,12 +23,17 @@ Local tests never hit the network: restore only runs when ``RENDER`` is set
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import logging
 import os
+import re
+import shutil
 import sqlite3
 import tempfile
 import threading
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -29,7 +42,15 @@ log = logging.getLogger(__name__)
 
 DEFAULT_REPO = "charliebrock2004/ai-trader"
 SNAPSHOT_BRANCH = "worker-endpoint"
+#: Legacy checkpoint: one JSON body whose ``sql`` field is a full dump.
 SNAPSHOT_PATH = "snapshot.json"
+#: Current checkpoint: a gzipped SQLite file and its description.
+SNAPSHOT_DB_NAME = "snapshot.db.gz"
+SNAPSHOT_META_NAME = "snapshot.meta.json"
+#: Ledger tables whose row counts decide whether a checkpoint may be published.
+LEDGER_TABLES = ("agent_life", "decisions", "paper_fills")
+_CHUNK = 1024 * 1024
+_build_lock = threading.Lock()
 
 _state: dict[str, Any] = {
     #: True once boot has decided what this process's ledger is (restored,
@@ -60,15 +81,13 @@ def _token() -> str:
     return (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
 
 
-def _raw_url() -> str:
-    return (
-        f"https://raw.githubusercontent.com/{_repo()}/{SNAPSHOT_BRANCH}/{SNAPSHOT_PATH}"
-    )
+def _raw_url(name: str = SNAPSHOT_PATH) -> str:
+    return f"https://raw.githubusercontent.com/{_repo()}/{SNAPSHOT_BRANCH}/{name}"
 
 
-def _api_url() -> str:
+def _api_url(name: str = SNAPSHOT_PATH) -> str:
     return (
-        f"https://api.github.com/repos/{_repo()}/contents/{SNAPSHOT_PATH}"
+        f"https://api.github.com/repos/{_repo()}/contents/{name}"
         f"?ref={SNAPSHOT_BRANCH}"
     )
 
@@ -116,9 +135,192 @@ def _db_is_empty(path: Path) -> bool:
 #: Candle caches are rebuildable from public APIs. Dumping them would blow
 #: past GitHub's file limits and is not the ledger.
 _SKIP_DUMP_TABLES = frozenset({"market_series", "market_candles", "sqlite_stat1", "sqlite_stat4"})
+_CACHE_TABLES = ("market_series", "market_candles")
+
+
+def _table_names(conn: sqlite3.Connection) -> set[str]:
+    return {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+
+
+def _count_ledger_rows(conn: sqlite3.Connection) -> dict[str, int]:
+    tables = _table_names(conn)
+    counts: dict[str, int] = {}
+    for table in LEDGER_TABLES:
+        if table in tables:
+            counts[table] = int(conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0])
+        else:
+            counts[table] = 0
+    return counts
+
+
+def _agent_fields(conn: sqlite3.Connection, latch: Optional[dict[str, Any]]) -> dict[str, Any]:
+    row = None
+    for columns in (
+        "desired_running, paper_equity, survival_state, terminated_at, last_processed_candle_ts",
+        "desired_running, paper_equity, survival_state, terminated_at",
+    ):
+        try:
+            row = conn.execute(f"SELECT {columns} FROM agent_life LIMIT 1").fetchone()
+            break
+        except sqlite3.Error:
+            continue
+    latched = bool(latch and latch.get("terminated"))
+    if not row:
+        return {
+            "desired_running": False,
+            "paper_equity": 100.0,
+            "survival_state": "HEALTHY",
+            "terminated": latched,
+            "last_processed_candle_ts": None,
+        }
+    return {
+        "desired_running": bool(row[0]),
+        "paper_equity": row[1],
+        "survival_state": row[2],
+        "terminated": bool(row[3]) or latched,
+        "last_processed_candle_ts": row[4] if len(row) > 4 else None,
+    }
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(_CHUNK), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _gzip_file(source: Path, target: Path) -> None:
+    """Stream ``source`` into ``target``. mtime=0 keeps equal ledgers byte-identical."""
+    with open(source, "rb") as raw, open(target, "wb") as out:
+        with gzip.GzipFile(filename="", fileobj=out, mode="wb", compresslevel=6, mtime=0) as packed:
+            shutil.copyfileobj(raw, packed, _CHUNK)
+
+
+def _gunzip_file(source: Path, target: Path) -> None:
+    with gzip.open(source, "rb") as packed, open(target, "wb") as out:
+        shutil.copyfileobj(packed, out, _CHUNK)
+
+
+def build_snapshot_file(
+    db_path: Optional[Path] = None, out_dir: Optional[Path] = None
+) -> dict[str, Any]:
+    """Write ``snapshot.db.gz`` and ``snapshot.meta.json`` and return the meta.
+
+    The live database is copied with SQLite's online backup API, so a writer is
+    never blocked for long and "database is locked" cannot happen. The candle
+    caches are dropped from the copy only, the copy is vacuumed, and the result
+    is streamed through gzip. Nothing here holds the ledger in memory.
+    """
+    from ai_trader.config import get_settings
+
+    path = Path(db_path) if db_path is not None else get_settings().resolve_database_path()
+    target_dir = Path(out_dir) if out_dir is not None else path.parent
+    latch = _latch_payload(path.parent)
+    meta: dict[str, Any] = {
+        "engine": "python-worker",
+        "format": "sqlite-gzip-1",
+        "live": False,
+        "live_trading_allowed": False,
+        "updated_at": _now(),
+        "latch": latch,
+        "sha": (os.environ.get("RENDER_GIT_COMMIT") or os.environ.get("GITHUB_SHA") or "")
+        or None,
+        "ledger_rows": {table: 0 for table in LEDGER_TABLES},
+        "sha256": None,
+        "size": 0,
+        "size_bytes": 0,
+    }
+    meta.update(_agent_fields_missing(latch))
+    if not path.exists():
+        return meta
+    target_dir.mkdir(parents=True, exist_ok=True)
+    with _build_lock:
+        work = Path(tempfile.mkdtemp(prefix="snapshot-", dir=str(target_dir)))
+        try:
+            copy = work / "copy.db"
+            source = sqlite3.connect(str(path), timeout=30.0)
+            try:
+                dest = sqlite3.connect(str(copy))
+                try:
+                    source.backup(dest, pages=2048, sleep=0.005)
+                finally:
+                    dest.close()
+            finally:
+                source.close()
+            conn = sqlite3.connect(str(copy), isolation_level=None)
+            try:
+                # A rollback journal on disk; WAL would leave side files behind.
+                conn.execute("PRAGMA journal_mode=DELETE")
+                conn.execute("PRAGMA temp_store=FILE")
+                tables = _table_names(conn)
+                # The caches are rebuilt from public APIs and the schema is
+                # created again at boot (CREATE TABLE IF NOT EXISTS).
+                for table in sorted(tables):
+                    if table in _CACHE_TABLES or table.startswith("sqlite_stat"):
+                        try:
+                            conn.execute(f'DROP TABLE IF EXISTS "{table}"')
+                        except sqlite3.Error:
+                            conn.execute(f'DELETE FROM "{table}"')
+                conn.execute("VACUUM")
+                meta["ledger_rows"] = _count_ledger_rows(conn)
+                meta.update(_agent_fields(conn, latch))
+            finally:
+                conn.close()
+            packed = work / SNAPSHOT_DB_NAME
+            _gzip_file(copy, packed)
+            meta["sha256"] = _sha256_file(packed)
+            meta["size"] = meta["size_bytes"] = packed.stat().st_size
+            described = work / SNAPSHOT_META_NAME
+            described.write_text(json.dumps(meta) + "\n", encoding="utf-8")
+            packed.replace(target_dir / SNAPSHOT_DB_NAME)
+            described.replace(target_dir / SNAPSHOT_META_NAME)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+    return meta
+
+
+def _agent_fields_missing(latch: Optional[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "desired_running": False,
+        "paper_equity": 100.0,
+        "survival_state": "HEALTHY",
+        "terminated": bool(latch and latch.get("terminated")),
+        "last_processed_candle_ts": None,
+    }
+
+
+def snapshot_file_path(db_path: Optional[Path] = None) -> Path:
+    from ai_trader.config import get_settings
+
+    path = Path(db_path) if db_path is not None else get_settings().resolve_database_path()
+    return path.parent / SNAPSHOT_DB_NAME
+
+
+def recent_snapshot_meta(
+    max_age_seconds: float, db_path: Optional[Path] = None
+) -> Optional[dict[str, Any]]:
+    """The meta of the checkpoint on disk if it was built within ``max_age_seconds``."""
+    import time
+
+    packed = snapshot_file_path(db_path)
+    described = packed.with_name(SNAPSHOT_META_NAME)
+    try:
+        if time.time() - described.stat().st_mtime > max_age_seconds:
+            return None
+        meta = json.loads(described.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict) or packed.stat().st_size != meta.get("size"):
+            return None
+        return meta
+    except (OSError, ValueError):
+        return None
 
 
 def dump_sqlite(path: Path) -> str:
+    """Legacy: the whole database as SQL text, in memory. Not used to checkpoint."""
     if not path.exists():
         return ""
     conn = sqlite3.connect(str(path))
@@ -163,7 +365,11 @@ def _latch_payload(data_dir: Path) -> Optional[dict[str, Any]]:
 
 
 def build_snapshot(db_path: Optional[Path] = None) -> dict[str, Any]:
-    """Serialise the current ledger. Safe to serve over GET — paper only."""
+    """Legacy: the ledger as one JSON-able body with an in-memory SQL dump.
+
+    Kept for one release behind ``LEGACY_SNAPSHOT_JSON`` and for restoring old
+    checkpoints. Checkpoints are built by :func:`build_snapshot_file`.
+    """
     from ai_trader.config import get_settings
 
     settings = get_settings()
@@ -221,10 +427,159 @@ def build_snapshot(db_path: Optional[Path] = None) -> dict[str, Any]:
     return meta
 
 
-#: The checkpoint is a dump of the whole audit trail and is several MB; the old
-#: 8-second budget was tight enough that a slow read could fail a restore.
+#: A slow read must not fail a restore: the checkpoint is tens of MB.
 FETCH_TIMEOUT_SECONDS = 45.0
 FETCH_ATTEMPTS = 3
+
+_HEADERS = {"user-agent": "ai-trader-persist"}
+_JSON_STRING_PIECE = re.compile(r'[^"\\]+|\\u[0-9a-fA-F]{4}|\\[^u]')
+_HIGH_SURROGATE_TAIL = re.compile(r"\\u[dD][89abAB][0-9a-fA-F]{2}$")
+
+
+def _download(url: str, target: Path) -> int:
+    """Stream ``url`` to ``target``. Returns the HTTP status; the body is never in memory."""
+    import httpx
+
+    with httpx.stream(
+        "GET", url, headers=_HEADERS, timeout=FETCH_TIMEOUT_SECONDS, follow_redirects=True
+    ) as response:
+        if response.status_code != 200:
+            return response.status_code
+        with open(target, "wb") as out:
+            for chunk in response.iter_bytes(_CHUNK):
+                out.write(chunk)
+    return 200
+
+
+def _split_legacy_snapshot(json_path: Path, sql_path: Path) -> Optional[dict[str, Any]]:
+    """Stream a legacy ``snapshot.json``: write its ``sql`` string to ``sql_path``
+    and return the remaining (small) fields. ``None`` if it has no ``sql`` string.
+
+    The legacy body is 60 MB, nearly all of it one JSON string. ``json.load``
+    would hold it several times over, which is what crashed the host.
+    """
+    head = ""
+    tail = ""
+    with open(json_path, "r", encoding="utf-8") as source, open(
+        sql_path, "w", encoding="utf-8"
+    ) as out:
+        buffer = ""
+        start = None
+        while start is None:
+            chunk = source.read(_CHUNK)
+            buffer += chunk
+            found = re.search(r'"sql"\s*:\s*"', buffer)
+            if found:
+                head, buffer, start = buffer[: found.start()], buffer[found.end() :], found.end()
+            elif not chunk or len(buffer) > 4 * _CHUNK:
+                return None
+        pos = 0
+        while True:
+            piece = _JSON_STRING_PIECE.match(buffer, pos)
+            if piece:
+                pos = piece.end()
+                continue
+            if pos < len(buffer) and buffer[pos] == '"':
+                out.write(json.loads(f'"{buffer[:pos]}"'))
+                tail = buffer[pos + 1 :] + source.read()
+                break
+            # End of what has been read, or an escape cut in half by the chunk
+            # boundary. Anything else here is not valid JSON.
+            if len(buffer) - pos >= 6:
+                return None
+            chunk = source.read(_CHUNK)
+            if not chunk:
+                return None
+            # Decode what is whole. A high surrogate waits for its other half.
+            cut = pos
+            if _HIGH_SURROGATE_TAIL.search(buffer[max(0, cut - 6) : cut]):
+                cut -= 6
+            if cut > 0:
+                out.write(json.loads(f'"{buffer[:cut]}"'))
+            buffer = buffer[cut:] + chunk
+            pos = 0
+    try:
+        rest = json.loads(f'{head}"sql": ""{tail}')
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(rest, dict):
+        return None
+    rest.pop("sql", None)
+    return rest
+
+
+def _packed_ledger_is_sound(packed: Path, scratch: Path) -> bool:
+    """True if ``packed`` gunzips completely into an intact database holding a ledger."""
+    try:
+        _gunzip_file(packed, scratch)
+        conn = sqlite3.connect(str(scratch))
+        try:
+            if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                return False
+            return _count_ledger_rows(conn)["agent_life"] >= 1
+        finally:
+            conn.close()
+    except (OSError, EOFError, sqlite3.Error, zlib.error):
+        return False
+    finally:
+        scratch.unlink(missing_ok=True)
+
+
+def _fetch_current(work: Path) -> tuple[str, Optional[dict[str, Any]]]:
+    """The ``snapshot.db.gz`` + ``snapshot.meta.json`` pair."""
+    meta_path = work / SNAPSHOT_META_NAME
+    status = _download(_raw_url(SNAPSHOT_META_NAME), meta_path)
+    if status == 404:
+        return "absent", None
+    if status != 200:
+        log.warning("checkpoint meta fetch returned %s", status)
+        return "failed", None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "invalid", None
+    if not isinstance(meta, dict) or meta.get("live") is True:
+        return "invalid", None
+    if not isinstance(meta.get("sha256"), str) or not meta["sha256"]:
+        return "invalid", None
+    packed = work / SNAPSHOT_DB_NAME
+    status = _download(_raw_url(SNAPSHOT_DB_NAME), packed)
+    if status != 200:
+        # The meta says there is a ledger. A missing file is a failed read.
+        log.warning("checkpoint database fetch returned %s", status)
+        return "failed", None
+    if _sha256_file(packed) != meta["sha256"]:
+        # The two files are separate commits behind a cache, so a meta can be
+        # read one version away from its database, and a publish can stop
+        # between them. Either version is a whole published ledger. Refusing it
+        # would leave the desk on a temporary book, so it is accepted if the
+        # file proves itself: gzip's own checksum, SQLite's integrity check and
+        # an agent_life row.
+        if not _packed_ledger_is_sound(packed, work / "verify.db"):
+            log.warning("checkpoint database does not match its sha256 and is not a sound ledger")
+            return "failed", None
+        log.warning("checkpoint database is a different version from its meta; using the database")
+        meta["updated_at"] = None
+    meta["db_gz_path"] = str(packed)
+    return "ok", meta
+
+
+def _fetch_legacy(work: Path) -> tuple[str, Optional[dict[str, Any]]]:
+    """The old single ``snapshot.json``, streamed to disk."""
+    json_path = work / SNAPSHOT_PATH
+    status = _download(_raw_url(SNAPSHOT_PATH), json_path)
+    if status == 404:
+        return "absent", None
+    if status != 200:
+        log.warning("checkpoint fetch returned %s", status)
+        return "failed", None
+    sql_path = work / "snapshot.sql"
+    body = _split_legacy_snapshot(json_path, sql_path)
+    json_path.unlink(missing_ok=True)
+    if body is None or body.get("live") is True:
+        return "invalid", None
+    body["sql_path"] = str(sql_path)
+    return "ok", body
 
 
 def _fetch_checkpoint_detailed() -> tuple[str, Optional[dict[str, Any]]]:
@@ -234,31 +589,27 @@ def _fetch_checkpoint_detailed() -> tuple[str, Optional[dict[str, Any]]]:
     we could not find out, and the two must never be confused: treating a
     failed read as "no checkpoint" is how a real ledger gets replaced by a
     fresh one.
+
+    The current pair is tried first; the legacy ``snapshot.json`` is used only
+    when GitHub says the pair does not exist. A body returned as "ok" names
+    files in a temporary directory (``work_dir``) that the caller removes.
     """
     import time
 
     for attempt in range(FETCH_ATTEMPTS):
+        work = Path(tempfile.mkdtemp(prefix="checkpoint-"))
         try:
-            import httpx
-
-            response = httpx.get(
-                _raw_url(),
-                headers={"user-agent": "ai-trader-persist", "accept": "application/json"},
-                timeout=FETCH_TIMEOUT_SECONDS,
-                follow_redirects=True,
-            )
-            if response.status_code == 404:
-                return "absent", None
-            if response.status_code != 200:
-                log.warning("checkpoint fetch returned %s", response.status_code)
-            else:
-                body = response.json()
-                if not isinstance(body, dict) or not isinstance(body.get("sql"), str):
-                    return "invalid", None
-                if body.get("live") is True:
-                    return "invalid", None
+            status, body = _fetch_current(work)
+            if status == "absent":
+                status, body = _fetch_legacy(work)
+            if status == "ok" and body is not None:
+                body["work_dir"] = str(work)
                 return "ok", body
+            shutil.rmtree(work, ignore_errors=True)
+            if status in {"absent", "invalid"}:
+                return status, None
         except Exception:  # noqa: BLE001 — a failed restore must not crash boot
+            shutil.rmtree(work, ignore_errors=True)
             log.exception("checkpoint fetch failed (attempt %s)", attempt + 1)
         if attempt + 1 < FETCH_ATTEMPTS:
             time.sleep(2.0 * (attempt + 1))
@@ -292,7 +643,10 @@ def ledger_row_counts(sql: str) -> dict[str, int]:
 
 
 def snapshot_problem(snapshot: dict[str, Any]) -> Optional[str]:
-    """Why this snapshot must not be published, or None if it may be."""
+    """Why this snapshot must not be published, or None if it may be.
+
+    Accepts the meta of a ``snapshot.db.gz`` and the legacy JSON body.
+    """
     if not persistence_status().get("settled"):
         return "The worker has not finished deciding its ledger yet (boot or restore in progress)."
     if persistence_status().get("kind") == "restore_failed":
@@ -302,12 +656,76 @@ def snapshot_problem(snapshot: dict[str, Any]) -> Optional[str]:
         )
     if snapshot.get("live") is True:
         return "Snapshot claims live trading."
-    sql = snapshot.get("sql")
-    if not isinstance(sql, str) or not sql.strip():
-        return "Snapshot has no ledger (empty database dump)."
-    if ledger_row_counts(sql)["agent_life"] < 1:
+    if "sql" in snapshot:
+        sql = snapshot.get("sql")
+        if not isinstance(sql, str) or not sql.strip():
+            return "Snapshot has no ledger (empty database dump)."
+        rows = ledger_row_counts(sql)
+    else:
+        if not snapshot.get("sha256") or not int(snapshot.get("size") or 0):
+            return "Snapshot has no ledger (no database file)."
+        rows = snapshot.get("ledger_rows")
+        if not isinstance(rows, dict):
+            return "Snapshot has no ledger row counts."
+    if int(rows.get("agent_life") or 0) < 1:
         return "Snapshot has no agent_life row; it is not a ledger."
     return None
+
+
+def _apply_sql_file(path: Path, sql_path: Path) -> None:
+    """Run a SQL dump one statement at a time, reading it line by line."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), isolation_level=None)
+    try:
+        conn.execute("PRAGMA foreign_keys=OFF;")
+        statement: list[str] = []
+        with open(sql_path, "r", encoding="utf-8") as source:
+            for line in source:
+                statement.append(line)
+                if line.rstrip().endswith(";") and sqlite3.complete_statement("".join(statement)):
+                    conn.execute("".join(statement))
+                    statement = []
+        rest = "".join(statement).strip()
+        if rest:
+            conn.execute(rest)
+        if conn.in_transaction:
+            conn.execute("COMMIT")
+        conn.execute("PRAGMA foreign_keys=ON;")
+    finally:
+        conn.close()
+
+
+def _apply_snapshot(db_path: Path, snapshot: dict[str, Any]) -> bool:
+    """Put a fetched checkpoint in place of an empty database. False if it holds no ledger."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    staged = db_path.with_name(db_path.name + ".restore")
+    for stale in (staged, Path(str(staged) + "-journal")):
+        stale.unlink(missing_ok=True)
+    try:
+        if snapshot.get("db_gz_path"):
+            _gunzip_file(Path(snapshot["db_gz_path"]), staged)
+        elif snapshot.get("sql_path"):
+            if Path(snapshot["sql_path"]).stat().st_size == 0:
+                return False
+            _apply_sql_file(staged, Path(snapshot["sql_path"]))
+        elif str(snapshot.get("sql") or "").strip():
+            _apply_sql(staged, str(snapshot["sql"]))
+        else:
+            return False
+        if _db_is_empty(staged):
+            return False
+        for side in ("-wal", "-shm"):
+            Path(str(db_path) + side).unlink(missing_ok=True)
+        staged.replace(db_path)
+        return True
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _discard_fetched(snapshot: Optional[dict[str, Any]]) -> None:
+    work = (snapshot or {}).get("work_dir")
+    if work:
+        shutil.rmtree(str(work), ignore_errors=True)
 
 
 def restore_if_needed(db_path: Path) -> dict[str, Any]:
@@ -351,21 +769,21 @@ def restore_if_needed(db_path: Path) -> dict[str, Any]:
             ),
         )
         return persistence_status()
-    if status != "ok" or not snapshot or not str(snapshot.get("sql") or "").strip():
-        _set_state(
-            settled=True,
-            kind="ephemeral",
-            durable=False,
-            restored=False,
-            warning=(
-                "No usable GitHub checkpoint. This free host has no disk; the "
-                "book starts at £100 and is published from the first checkpoint."
-            ),
-        )
-        return persistence_status()
     try:
-        _apply_sql(db_path, str(snapshot["sql"]))
-        latch = snapshot.get("latch")
+        restored = bool(snapshot) and _apply_snapshot(db_path, snapshot or {})
+        if not restored:
+            _set_state(
+                settled=True,
+                kind="ephemeral",
+                durable=False,
+                restored=False,
+                warning=(
+                    "No usable GitHub checkpoint. This free host has no disk; the "
+                    "book starts at £100 and is published from the first checkpoint."
+                ),
+            )
+            return persistence_status()
+        latch = (snapshot or {}).get("latch")
         if isinstance(latch, dict) and latch.get("terminated"):
             (db_path.parent / "TERMINAL").write_text(
                 json.dumps(latch, indent=2) + "\n", encoding="utf-8"
@@ -375,10 +793,12 @@ def restore_if_needed(db_path: Path) -> dict[str, Any]:
             kind="github-checkpoint",
             durable=True,
             restored=True,
-            updated_at=snapshot.get("updated_at"),
+            updated_at=(snapshot or {}).get("updated_at"),
             warning=None,
         )
-        log.info("restored paper ledger from GitHub checkpoint %s", snapshot.get("updated_at"))
+        log.info(
+            "restored paper ledger from GitHub checkpoint %s", (snapshot or {}).get("updated_at")
+        )
     except Exception:  # noqa: BLE001
         log.exception("checkpoint restore failed; continuing with a local book")
         _set_state(
@@ -391,74 +811,82 @@ def restore_if_needed(db_path: Path) -> dict[str, Any]:
                 "and will not publish it."
             ),
         )
+    finally:
+        _discard_fetched(snapshot)
     return persistence_status()
 
 
-def _put_github(payload: dict[str, Any]) -> bool:
+#: The worker's own push goes through GitHub's contents API, which takes the
+#: file base64-encoded in one request body. Above this size the worker leaves
+#: publishing to the checkpoint workflow rather than build that body.
+MAX_DIRECT_PUSH_BYTES = 20 * 1024 * 1024
+
+
+def _put_file(name: str, content: bytes, headers: dict[str, str]) -> bool:
+    import base64
+
+    import httpx
+
+    current = httpx.get(_api_url(name), headers=headers, timeout=8.0)
+    sha = None
+    if current.status_code == 200:
+        body = current.json()
+        if isinstance(body, dict):
+            sha = body.get("sha")
+    message = {
+        "message": "paper ledger checkpoint [skip ci]",
+        "content": base64.b64encode(content).decode("ascii"),
+        "branch": SNAPSHOT_BRANCH,
+    }
+    if sha:
+        message["sha"] = sha
+    put = httpx.put(
+        f"https://api.github.com/repos/{_repo()}/contents/{name}",
+        headers=headers,
+        json=message,
+        timeout=60.0,
+    )
+    return put.status_code in {200, 201}
+
+
+def _put_github(meta: dict[str, Any], packed: Path) -> bool:
+    """Push the database, then its meta. A reader that sees a mismatched pair retries."""
     token = _token()
     if not token:
         return False
     try:
-        import base64
-
-        import httpx
-
+        if packed.stat().st_size > MAX_DIRECT_PUSH_BYTES:
+            log.warning("checkpoint is too large to push directly; the workflow copies it")
+            return False
         headers = {
             "authorization": f"Bearer {token}",
             "accept": "application/vnd.github+json",
             "user-agent": "ai-trader-persist",
         }
-        current = httpx.get(_api_url(), headers=headers, timeout=8.0)
-        sha = None
-        if current.status_code == 200:
-            body = current.json()
-            if isinstance(body, dict):
-                sha = body.get("sha")
-        encoded = base64.b64encode(
-            json.dumps(payload, indent=2).encode("utf-8")
-        ).decode("ascii")
-        message = {
-            "message": "paper ledger checkpoint [skip ci]",
-            "content": encoded,
-            "branch": SNAPSHOT_BRANCH,
-        }
-        if sha:
-            message["sha"] = sha
-        put = httpx.put(
-            f"https://api.github.com/repos/{_repo()}/contents/{SNAPSHOT_PATH}",
-            headers=headers,
-            json=message,
-            timeout=12.0,
-        )
-        return put.status_code in {200, 201}
+        if not _put_file(SNAPSHOT_DB_NAME, packed.read_bytes(), headers):
+            return False
+        return _put_file(SNAPSHOT_META_NAME, (json.dumps(meta) + "\n").encode("utf-8"), headers)
     except Exception:  # noqa: BLE001
         log.exception("checkpoint push failed")
         return False
 
 
 def checkpoint(db_path: Optional[Path] = None) -> dict[str, Any]:
-    """Write a snapshot locally and, if a token exists, to GitHub."""
+    """Write ``snapshot.db.gz`` + meta locally and, if a token exists, to GitHub."""
     from ai_trader.config import get_settings
 
     settings = get_settings()
     path = Path(db_path) if db_path is not None else settings.resolve_database_path()
-    snapshot = build_snapshot(path)
+    try:
+        snapshot = build_snapshot_file(path)
+    except Exception:  # noqa: BLE001 — a failed checkpoint must not stop the worker
+        log.exception("local checkpoint failed")
+        return {"live": False, "live_trading_allowed": False, "sha256": None, "size": 0}
     problem = snapshot_problem(snapshot)
     if problem:
         log.warning("checkpoint not published: %s", problem)
         return snapshot
-    local = path.parent / "checkpoint.json"
-    try:
-        tmp = tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", delete=False, dir=str(path.parent), suffix=".tmp"
-        )
-        with tmp as handle:
-            json.dump(snapshot, handle, indent=2)
-            handle.write("\n")
-        Path(tmp.name).replace(local)
-    except Exception:  # noqa: BLE001
-        log.exception("local checkpoint failed")
-    pushed = _put_github(snapshot)
+    pushed = _put_github(snapshot, path.parent / SNAPSHOT_DB_NAME)
     _set_state(
         kind="github-checkpoint" if (pushed or persistence_status()["kind"] == "github-checkpoint") else "ephemeral",
         durable=bool(pushed) or persistence_status().get("durable") is True,
@@ -480,6 +908,9 @@ __all__ = [
     "ledger_row_counts",
     "snapshot_problem",
     "build_snapshot",
+    "build_snapshot_file",
+    "recent_snapshot_meta",
+    "snapshot_file_path",
     "checkpoint",
     "persistence_status",
     "restore_if_needed",

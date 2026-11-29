@@ -316,11 +316,73 @@ def test_snapshot_is_paper_only_and_not_a_trade(isolated_env, monkeypatch) -> No
     # The snapshot is only served once the ledger exists and boot has settled
     # what it is; until then it is a 503, never an empty dump.
     get_runtime()
-    response = client.get("/api/snapshot")
+    response = client.get("/api/snapshot/meta")
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["publishable"] is True
     assert body["live"] is False
     assert body["live_trading_allowed"] is False
     assert body["engine"] == "python-worker"
-    assert isinstance(body.get("sql"), str)
+    assert "sql" not in body
+    assert body["ledger_rows"]["agent_life"] >= 1
+    assert set(body["ledger_rows"]) == {"agent_life", "decisions", "paper_fills"}
+
+    import gzip
+    import hashlib
+
+    packed = client.get("/api/snapshot.db.gz")
+    assert packed.status_code == 200
+    assert hashlib.sha256(packed.content).hexdigest() == body["sha256"]
+    assert len(packed.content) == body["size"] == body["size_bytes"]
+    assert gzip.decompress(packed.content).startswith(b"SQLite format 3")
+
+    # The in-memory JSON dump is retired; it only answers when switched back on.
+    gone = client.get("/api/snapshot")
+    assert gone.status_code == 410
+    assert gone.json()["live"] is False
+    monkeypatch.setenv("LEGACY_SNAPSHOT_JSON", "true")
+    legacy = client.get("/api/snapshot")
+    assert legacy.status_code == 200
+    assert legacy.json()["live_trading_allowed"] is False
+    assert isinstance(legacy.json().get("sql"), str)
+
+
+def test_snapshot_endpoints_refuse_until_boot_has_settled(isolated_env, monkeypatch) -> None:
+    client = _client(monkeypatch)
+    from ai_trader import persist
+    from ai_trader.runtime import get_runtime
+
+    get_runtime()
+    assert client.get("/api/snapshot/meta").status_code == 200
+    monkeypatch.setattr(persist, "_state", dict(persist._state, settled=False))
+    for path in ("/api/snapshot/meta", "/api/snapshot.db.gz"):
+        refused = client.get(path)
+        assert refused.status_code == 503, path
+        assert refused.json()["publishable"] is False
+
+
+def test_public_snapshot_requests_reuse_a_recent_build(isolated_env, monkeypatch) -> None:
+    client = _client(monkeypatch)
+    from ai_trader import http_api, persist
+    from ai_trader.runtime import get_runtime
+
+    get_runtime()
+    builds: list[int] = []
+    real = persist.build_snapshot_file
+
+    def counted(*args, **kwargs):
+        builds.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(persist, "build_snapshot_file", counted)
+    first = client.get("/api/snapshot/meta").json()
+    for _ in range(5):
+        again = client.get("/api/snapshot/meta")
+        assert again.status_code == 200
+        assert again.json()["sha256"] == first["sha256"]
+        assert client.get("/api/snapshot.db.gz").status_code == 200
+    assert len(builds) == 1
+
+    monkeypatch.setattr(http_api, "SNAPSHOT_REUSE_SECONDS", 0.0)
+    assert client.get("/api/snapshot/meta").status_code == 200
+    assert len(builds) == 2
