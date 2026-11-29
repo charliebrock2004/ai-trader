@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "git": {
+    "deploymentEnabled": {
+      "worker-endpoint": false,
+      "tournament-snapshots": false
+    }
+  }
+}
