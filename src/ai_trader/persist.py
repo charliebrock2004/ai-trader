@@ -33,6 +33,7 @@ import shutil
 import sqlite3
 import tempfile
 import threading
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -488,6 +489,23 @@ def _split_legacy_snapshot(json_path: Path, sql_path: Path) -> Optional[dict[str
     return rest
 
 
+def _packed_ledger_is_sound(packed: Path, scratch: Path) -> bool:
+    """True if ``packed`` gunzips completely into an intact database holding a ledger."""
+    try:
+        _gunzip_file(packed, scratch)
+        conn = sqlite3.connect(str(scratch))
+        try:
+            if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                return False
+            return _count_ledger_rows(conn)["agent_life"] >= 1
+        finally:
+            conn.close()
+    except (OSError, EOFError, sqlite3.Error, zlib.error):
+        return False
+    finally:
+        scratch.unlink(missing_ok=True)
+
+
 def _fetch_current(work: Path) -> tuple[str, Optional[dict[str, Any]]]:
     """The ``snapshot.db.gz`` + ``snapshot.meta.json`` pair."""
     meta_path = work / SNAPSHOT_META_NAME
@@ -512,9 +530,17 @@ def _fetch_current(work: Path) -> tuple[str, Optional[dict[str, Any]]]:
         log.warning("checkpoint database fetch returned %s", status)
         return "failed", None
     if _sha256_file(packed) != meta["sha256"]:
-        # Usually the two files were read either side of a new checkpoint.
-        log.warning("checkpoint database does not match its sha256")
-        return "failed", None
+        # The two files are separate commits behind a cache, so a meta can be
+        # read one version away from its database, and a publish can stop
+        # between them. Either version is a whole published ledger. Refusing it
+        # would leave the desk on a temporary book, so it is accepted if the
+        # file proves itself: gzip's own checksum, SQLite's integrity check and
+        # an agent_life row.
+        if not _packed_ledger_is_sound(packed, work / "verify.db"):
+            log.warning("checkpoint database does not match its sha256 and is not a sound ledger")
+            return "failed", None
+        log.warning("checkpoint database is a different version from its meta; using the database")
+        meta["updated_at"] = None
     meta["db_gz_path"] = str(packed)
     return "ok", meta
 

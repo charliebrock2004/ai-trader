@@ -387,6 +387,47 @@ def test_unreadable_pair_is_a_failed_restore_not_a_fresh_book(
     assert "could not be read" in persist.snapshot_problem(persist.build_snapshot_file(db))
 
 
+def test_database_one_version_away_from_its_meta_is_still_restored(isolated_env, monkeypatch) -> None:
+    """Two files behind a cache, or a publish that stopped between them."""
+    source = isolated_env / "source"
+    source.mkdir()
+    db = _ledger(source / "ai_trader.db", decisions=5)
+    persist.build_snapshot_file(db)
+    stale_meta = (source / "snapshot.meta.json").read_bytes()
+    conn = sqlite3.connect(str(db))
+    conn.execute("INSERT INTO decisions (body) VALUES ('newer')")
+    conn.commit()
+    conn.close()
+    persist.build_snapshot_file(db)
+    files = {**_pair(source), "snapshot.meta.json": stale_meta}
+    assert json.loads(stale_meta)["sha256"] != hashlib.sha256(files["snapshot.db.gz"]).hexdigest()
+    _serve(monkeypatch, files)
+    target = isolated_env / "boot" / "ai_trader.db"
+    result = restore_if_needed(target)
+    assert result["restored"] is True
+    assert len(_rows(target, "decisions")) == 6
+    assert [p.name for p in target.parent.iterdir()] == ["ai_trader.db"]
+
+
+@pytest.mark.parametrize("damage", ["truncated", "not a ledger"])
+def test_mismatched_database_that_is_not_a_sound_ledger_is_refused(
+    isolated_env, monkeypatch, damage
+) -> None:
+    source = isolated_env / "source"
+    source.mkdir()
+    db = _ledger(source / "ai_trader.db", decisions=400)
+    persist.build_snapshot_file(db)
+    files = _pair(source)
+    if damage == "truncated":
+        files["snapshot.db.gz"] = files["snapshot.db.gz"][:-200]
+    else:
+        files["snapshot.db.gz"] = gzip.compress(b"SQLite format 3\x00" + b"\x00" * 4096)
+    _serve(monkeypatch, files)
+    target = isolated_env / "boot" / "ai_trader.db"
+    assert restore_if_needed(target)["kind"] == "restore_failed"
+    assert not target.exists()
+
+
 def test_no_checkpoint_at_all_starts_an_ephemeral_book(isolated_env, monkeypatch) -> None:
     asked = _serve(monkeypatch, {})
     result = restore_if_needed(isolated_env / "boot" / "ai_trader.db")
