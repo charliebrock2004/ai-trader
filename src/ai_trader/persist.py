@@ -300,6 +300,25 @@ def snapshot_file_path(db_path: Optional[Path] = None) -> Path:
     return path.parent / SNAPSHOT_DB_NAME
 
 
+def recent_snapshot_meta(
+    max_age_seconds: float, db_path: Optional[Path] = None
+) -> Optional[dict[str, Any]]:
+    """The meta of the checkpoint on disk if it was built within ``max_age_seconds``."""
+    import time
+
+    packed = snapshot_file_path(db_path)
+    described = packed.with_name(SNAPSHOT_META_NAME)
+    try:
+        if time.time() - described.stat().st_mtime > max_age_seconds:
+            return None
+        meta = json.loads(described.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict) or packed.stat().st_size != meta.get("size"):
+            return None
+        return meta
+    except (OSError, ValueError):
+        return None
+
+
 def dump_sqlite(path: Path) -> str:
     """Legacy: the whole database as SQL text, in memory. Not used to checkpoint."""
     if not path.exists():
@@ -890,6 +909,7 @@ __all__ = [
     "snapshot_problem",
     "build_snapshot",
     "build_snapshot_file",
+    "recent_snapshot_meta",
     "snapshot_file_path",
     "checkpoint",
     "persistence_status",

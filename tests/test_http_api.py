@@ -359,3 +359,30 @@ def test_snapshot_endpoints_refuse_until_boot_has_settled(isolated_env, monkeypa
         refused = client.get(path)
         assert refused.status_code == 503, path
         assert refused.json()["publishable"] is False
+
+
+def test_public_snapshot_requests_reuse_a_recent_build(isolated_env, monkeypatch) -> None:
+    client = _client(monkeypatch)
+    from ai_trader import http_api, persist
+    from ai_trader.runtime import get_runtime
+
+    get_runtime()
+    builds: list[int] = []
+    real = persist.build_snapshot_file
+
+    def counted(*args, **kwargs):
+        builds.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(persist, "build_snapshot_file", counted)
+    first = client.get("/api/snapshot/meta").json()
+    for _ in range(5):
+        again = client.get("/api/snapshot/meta")
+        assert again.status_code == 200
+        assert again.json()["sha256"] == first["sha256"]
+        assert client.get("/api/snapshot.db.gz").status_code == 200
+    assert len(builds) == 1
+
+    monkeypatch.setattr(http_api, "SNAPSHOT_REUSE_SECONDS", 0.0)
+    assert client.get("/api/snapshot/meta").status_code == 200
+    assert len(builds) == 2

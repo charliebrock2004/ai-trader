@@ -93,6 +93,10 @@ class _RateLimiter:
             return True
 
 
+#: How long a built checkpoint is served before the next request rebuilds it.
+SNAPSHOT_REUSE_SECONDS = 60.0
+
+
 def _json(payload: dict[str, Any], status: int = 200) -> JSONResponse:
     return JSONResponse(payload, status_code=status, headers=_NO_STORE)
 
@@ -254,9 +258,11 @@ def create_app() -> FastAPI:
         return read("tournament")
 
     def _snapshot_meta() -> tuple[dict[str, Any], int]:
-        from ai_trader.persist import build_snapshot_file, snapshot_problem
+        from ai_trader.persist import build_snapshot_file, recent_snapshot_meta, snapshot_problem
 
-        meta = build_snapshot_file()
+        # These routes are public. A rebuild copies the whole ledger, so a
+        # recent build is reused rather than repeated for every caller.
+        meta = recent_snapshot_meta(SNAPSHOT_REUSE_SECONDS) or build_snapshot_file()
         problem = snapshot_problem(meta)
         if problem:
             # 503, not an empty ledger. The checkpoint job treats any non-200
