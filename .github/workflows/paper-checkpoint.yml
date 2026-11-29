@@ -22,6 +22,14 @@
 # now refused unless the worker marks it publishable, it contains an agent_life
 # row, and it has at least as many decisions and fills as the stored copy. An
 # intentional reset needs a manual run with allow_reset=true.
+#
+# What is copied
+# --------------
+# snapshot.db.gz (a gzipped SQLite file, built on the worker's disk) and
+# snapshot.meta.json (its sha256, size and ledger row counts). The earlier
+# single snapshot.json grew to 60 MB and building it in memory crashed the
+# worker. The old snapshot.json is left on the branch untouched: a worker
+# restores it only when the new pair is absent.
 name: paper-checkpoint
 
 on:
@@ -62,40 +70,66 @@ jobs:
       - name: Write the validator
         run: |
           cat > /tmp/validate.py <<'PY'
-          import json, os, pathlib, sys
+          import gzip, hashlib, json, os, pathlib, shutil, sqlite3, sys
 
-          def counts(sql):
-              out = {"agent_life": 0, "decisions": 0, "paper_fills": 0}
-              for line in (sql or "").splitlines():
-                  for t in out:
-                      if line.startswith(f'INSERT INTO "{t}"') or line.startswith(f"INSERT INTO {t} "):
-                          out[t] += 1
-              return out
+          TABLES = ("agent_life", "decisions", "paper_fills")
+          meta_path = pathlib.Path("/tmp/snapshot.meta.json")
+          gz_path = pathlib.Path("/tmp/snapshot.db.gz")
 
-          new = json.loads(pathlib.Path("/tmp/snapshot.json").read_text(encoding="utf-8"))
-          if new.get("live") is True:
+          new = json.loads(meta_path.read_text(encoding="utf-8"))
+          if new.get("live") is True or new.get("live_trading_allowed") is True:
               sys.exit("refusing: snapshot claims live trading")
           if new.get("publishable") is not True:
               sys.exit(f"refusing: worker says not publishable: {new.get('reason')}")
-          sql = new.get("sql")
-          if not isinstance(sql, str) or not sql.strip():
+          if not new.get("sha256") or not new.get("size"):
               sys.exit("refusing: snapshot has an empty ledger")
-          n = counts(sql)
+
+          digest = hashlib.sha256()
+          with open(gz_path, "rb") as handle:
+              for chunk in iter(lambda: handle.read(1 << 20), b""):
+                  digest.update(chunk)
+          if digest.hexdigest() != new["sha256"] or gz_path.stat().st_size != new["size"]:
+              sys.exit("refusing: snapshot.db.gz does not match the sha256 and size in its meta")
+
+          # Count the rows in the file itself rather than trusting the meta.
+          with gzip.open(gz_path, "rb") as packed, open("/tmp/snapshot.db", "wb") as out:
+              shutil.copyfileobj(packed, out, 1 << 20)
+          conn = sqlite3.connect("/tmp/snapshot.db")
+          try:
+              if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                  sys.exit("refusing: snapshot database fails its integrity check")
+              tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+              n = {
+                  t: conn.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0] if t in tables else 0
+                  for t in TABLES
+              }
+          finally:
+              conn.close()
+              os.remove("/tmp/snapshot.db")
           if n["agent_life"] < 1:
               sys.exit("refusing: snapshot has no agent_life row")
-          old_path = pathlib.Path("snapshot.json")
-          if old_path.exists() and os.environ.get("ALLOW_RESET") != "true":
+
+          # The stored counts: the current meta, or url.json from before the
+          # move to snapshot.db.gz (it has carried ledger_rows all along).
+          old = None
+          for name in ("snapshot.meta.json", "url.json"):
               try:
-                  old = counts(json.loads(old_path.read_text(encoding="utf-8")).get("sql") or "")
+                  rows = json.loads(pathlib.Path(name).read_text(encoding="utf-8")).get("ledger_rows")
               except Exception:
-                  old = {"decisions": 0, "paper_fills": 0}
+                  rows = None
+              if isinstance(rows, dict):
+                  old = rows
+                  break
+          if old and os.environ.get("ALLOW_RESET") != "true":
               for table in ("decisions", "paper_fills"):
-                  if n[table] < old.get(table, 0):
+                  if n[table] < int(old.get(table) or 0):
                       sys.exit(
                           f"refusing: {table} would shrink from {old[table]} to {n[table]}. "
                           "Run manually with allow_reset=true if this reset is intended."
                       )
-          pathlib.Path("snapshot.json").write_text(json.dumps(new, indent=2) + "\n", encoding="utf-8")
+          new["ledger_rows"] = n
+          shutil.copyfile(gz_path, "snapshot.db.gz")
+          pathlib.Path("snapshot.meta.json").write_text(json.dumps(new) + "\n", encoding="utf-8")
           pathlib.Path("url.json").write_text(
               json.dumps(
                   {
@@ -105,8 +139,7 @@ jobs:
                       "live_trading_allowed": False,
                       "updated_at": new.get("updated_at"),
                       "ledger_rows": n,
-                  },
-                  indent=2,
+                  }
               )
               + "\n",
               encoding="utf-8",
@@ -132,7 +165,11 @@ jobs:
             # The worker answers 503 until boot has settled what its ledger is.
             code=000
             for i in $(seq 1 12); do
-              code=$(curl -sS --max-time 60 -o /tmp/snapshot.json -w '%{http_code}' "$WORKER/api/snapshot" || echo 000)
+              # The meta call builds the file on the worker; the second call streams it.
+              code=$(curl -sS --max-time 120 -o /tmp/snapshot.meta.json -w '%{http_code}' "$WORKER/api/snapshot/meta" || echo 000)
+              if [ "$code" = "200" ]; then
+                code=$(curl -sS --max-time 300 -o /tmp/snapshot.db.gz -w '%{http_code}' "$WORKER/api/snapshot.db.gz" || echo 000)
+              fi
               if [ "$code" = "200" ]; then break; fi
               echo "snapshot not ready (HTTP $code); retrying"
               sleep 10
@@ -145,7 +182,7 @@ jobs:
               echo "Snapshot refused; nothing published."
               return 0
             fi
-            git add snapshot.json url.json
+            git add snapshot.db.gz snapshot.meta.json url.json
             if git diff --cached --quiet; then
               echo "No ledger change."
               return 0
