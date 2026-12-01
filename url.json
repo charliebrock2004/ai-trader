@@ -1,1 +1,1 @@
-{"url": "https://ai-trader-elxv.onrender.com", "engine": "python-worker", "live": false, "live_trading_allowed": false, "updated_at": "2026-12-01T00:56:30Z", "ledger_rows": {"agent_life": 1, "decisions": 36465, "paper_fills": 12}}
+{"url": "https://ai-trader-elxv.onrender.com", "engine": "python-worker", "live": false, "live_trading_allowed": false, "updated_at": "2026-12-01T01:08:44Z", "ledger_rows": {"agent_life": 1, "decisions": 36467, "paper_fills": 12}}
